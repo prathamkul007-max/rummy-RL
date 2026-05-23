@@ -1,0 +1,56 @@
+from __future__ import annotations
+
+import numpy as np
+
+from meldmaster.agents.mindist_agent import MinDistBaseAgent
+from meldmaster.agents.obs_utils import (
+    ACTION_DECLARE,
+    ACTION_DISCARD_BASE,
+    card_value_from_index,
+    get_hand_indices,
+    get_phase,
+    get_wildcard_rank,
+)
+from meldmaster.mindist import mindist_all14
+from meldmaster.minscore import minscore
+
+
+class MinDistScoreAgent(MinDistBaseAgent):
+
+    def act(self, observation: dict[str, np.ndarray]) -> int:
+        obs = observation["observation"]
+        mask = observation["action_mask"]
+        phase = get_phase(obs)
+
+        if phase == "draw":
+            return self._draw(obs, mask)
+        return self._discard(obs, mask)
+
+    def _discard(self, obs: np.ndarray, mask: np.ndarray) -> int:
+        if mask[ACTION_DECLARE]:
+            return ACTION_DECLARE
+
+        hand = get_hand_indices(obs)
+        wc = get_wildcard_rank(obs)
+
+        dists = mindist_all14(hand, wc)
+        best_d = int(dists.min())
+
+        candidates: list[tuple[int, int, int]] = []
+        for pos in range(len(hand)):
+            if int(dists[pos]) != best_d:
+                continue
+            ci = hand[pos]
+            a = ACTION_DISCARD_BASE + ci
+            if not mask[a]:
+                continue
+            remaining = [hand[j] for j in range(len(hand)) if j != pos]
+            s = minscore(remaining, wc)
+            val = card_value_from_index(ci)
+            candidates.append((s, -val, ci))
+
+        if candidates:
+            candidates.sort()
+            return ACTION_DISCARD_BASE + candidates[0][2]
+
+        return self._fallback_discard(mask, hand)

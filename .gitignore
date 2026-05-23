@@ -1,0 +1,57 @@
+# Python
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+
+# Training artifacts
+checkpoints/
+wandb/
+logs/
+
+# Data files
+game_data/
+*.rummy
+*.rummyb
+
+# Eval data
+evals/
+*.csv
+*.json
+
+# Model weights
+*.pt
+*.pth
+
+# Paper / reference material
+tex/
+papers/
+cog-2025-papers/
+
+# Misc
+*.aux
+*.log
+*.out
+*.blg
+*.bbl
+*.pdf
+*.png
+*.jpeg
+task.md
+GAME_FORMAT.md
+sync.py
+.numba_cache/
+.antigravitycli/
+mate/
