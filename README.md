@@ -48,6 +48,21 @@ PYTHONPATH=. uv run --group train python examples/train.py --n-envs 128 --update
 PYTHONPATH=. uv run --group train python examples/train.py --resume checkpoints/rummy_final.pt
 ```
 
+## Oracle critic + belief head + search (`--policy-arch oracle`)
+
+- **Oracle critic** (PerfectDou-style): the value net also sees the opponent hand and the closed deck during training; the actor never does.
+- **Belief head**: the actor predicts the opponent's hand (BCE aux loss, `--belief-coef`).
+- **Search at play time**: candidates (top-k by prior) x belief-sampled hidden states, opponent reply by policy, leaf scored by the oracle critic (`meldmaster/search.py`).
+- **Hand GAN** (optional A/B): conditional GAN that samples opponent hands instead of the belief head (`meldmaster/hand_gan.py`).
+
+```bash
+PYTHONPATH=. uv run --group train python examples/train.py --policy-arch oracle --n-envs 128 --updates 10000 --run-name oracle
+PYTHONPATH=. uv run --group train python examples/train_hand_gan.py --checkpoint checkpoints/oracle_final.pt   # prints belief vs GAN hit/diversity
+cd examples && PYTHONPATH=.. uv run --group train python evaluate_checkpoints.py --checkpoints ../checkpoints/oracle_final.pt --search            # belief sampler
+cd examples && PYTHONPATH=.. uv run --group train python evaluate_checkpoints.py --checkpoints ../checkpoints/oracle_final.pt --search --gan ../checkpoints/hand_gan.pt
+PYTHONPATH=. uv run --group dev --group train pytest tests -q
+```
+
 ## Evaluation
 
 ```bash

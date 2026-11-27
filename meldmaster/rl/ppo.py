@@ -14,7 +14,7 @@ import torch.nn.functional as F
 from torch.optim import Adam
 from torch import nn
 
-from meldmaster.env import OBS_DIM, NUM_ACTIONS
+from meldmaster.env import OBS_DIM, NUM_ACTIONS, NUM_CARDS, ORACLE_DIM
 from meldmaster.rl.policy import build_policy, resolve_policy_arch
 from meldmaster.rl.vec_env import VecRummyEnv
 
@@ -42,6 +42,7 @@ class PPOConfig:
 
     hidden_dim: int = 256
     policy_arch: str = "conv"
+    belief_coef: float = 0.25  # aux opponent-hand BCE (oracle arch only)
 
     target_kl: float | None = 0.015
 
@@ -123,6 +124,7 @@ def _collect_rollout(
 
     obs_buf = np.zeros((T, N, OBS_DIM), dtype=np.float32)
     mask_buf = np.zeros((T, N, NUM_ACTIONS), dtype=np.int8)
+    oracle_buf = np.zeros((T, N, ORACLE_DIM), dtype=np.float32)
     act_buf = np.zeros((T, N), dtype=np.int64)
     logp_buf = np.zeros((T, N), dtype=np.float32)
     val_buf = np.zeros((T, N), dtype=np.float32)
@@ -142,6 +144,8 @@ def _collect_rollout(
         obs, masks = vec_env.get_obs()
         obs_buf[t] = obs
         mask_buf[t] = masks
+        oracle_buf[t] = vec_env.get_oracle()
+        oracle_t = torch.from_numpy(oracle_buf[t]).to(dev)
 
         if use_pinned:
             np.copyto(_obs_np,  obs)
@@ -153,7 +157,7 @@ def _collect_rollout(
             mask_t = torch.from_numpy(masks).to(dev)
 
         with torch.no_grad(), torch.amp.autocast("cuda", enabled=amp_enabled):
-            logits, values = model(obs_t)
+            logits, values = model(obs_t, oracle_t)
             logits = model.masked_logits(logits, mask_t)
             dist = torch.distributions.Categorical(logits=logits)
             actions = dist.sample()
@@ -174,7 +178,8 @@ def _collect_rollout(
     else:
         boot_t = torch.from_numpy(obs).to(dev)
     with torch.no_grad(), torch.amp.autocast("cuda", enabled=amp_enabled):
-        last_values = model.critic_forward(boot_t).cpu().numpy()
+        boot_oracle = torch.from_numpy(vec_env.get_oracle()).to(dev)
+        last_values = model.critic_forward(boot_t, boot_oracle).float().cpu().numpy()
     last_values[done_buf[-1]] = 0.0
 
     adv, returns = _gae(rew_buf, done_buf, val_buf, cfg.gamma, cfg.gae_lambda, last_values)
@@ -183,6 +188,7 @@ def _collect_rollout(
     flat = {
         "obs": obs_buf.reshape(total, -1),
         "mask": mask_buf.reshape(total, -1),
+        "oracle": oracle_buf.reshape(total, -1),
         "act": act_buf.reshape(total),
         "logp": logp_buf.reshape(total),
         "val": val_buf.reshape(total),
@@ -203,6 +209,8 @@ def _ppo_update(
 ) -> dict[str, float]:
     obs = torch.from_numpy(batch["obs"]).to(dev)
     mask = torch.from_numpy(batch["mask"]).to(dev)
+    oracle = torch.from_numpy(batch["oracle"]).to(dev)
+    has_belief = getattr(model, "has_belief", False)
     act = torch.from_numpy(batch["act"]).to(dev)
     old_logp = torch.from_numpy(batch["logp"]).to(dev)
     old_val = torch.from_numpy(batch["val"]).to(dev)
@@ -214,6 +222,8 @@ def _ppo_update(
     amp_enabled = cfg.use_amp and dev.type == "cuda"
 
     totals = {"policy_loss": 0.0, "value_loss": 0.0, "entropy": 0.0, "approx_kl": 0.0}
+    if has_belief:
+        totals.update(belief_bce=0.0, belief_recall13=0.0)
     n_updates = 0
 
     model.train()
@@ -226,7 +236,10 @@ def _ppo_update(
             mb = idx[start:start + cfg.mini_batch_size]
 
             with torch.amp.autocast("cuda", enabled=amp_enabled):
-                logits, value = model(obs[mb])
+                if has_belief:
+                    logits, value, belief_logits = model.forward_all(obs[mb], oracle[mb])
+                else:
+                    logits, value = model(obs[mb], oracle[mb])
                 logits = model.masked_logits(logits, mask[mb])
                 dist = torch.distributions.Categorical(logits=logits)
                 new_logp = dist.log_prob(act[mb])
@@ -240,6 +253,11 @@ def _ppo_update(
                 value_loss = ((value - ret[mb]) ** 2).mean()
 
                 loss = policy_loss + cfg.vf_coef * value_loss - cfg.ent_coef * entropy
+
+                if has_belief:
+                    opp_hand = oracle[mb, :NUM_CARDS]
+                    belief_bce = F.binary_cross_entropy_with_logits(belief_logits.float(), opp_hand.float())
+                    loss = loss + cfg.belief_coef * belief_bce
 
                 if bc_policy is not None and bc_kl_coef > 0:
                     with torch.no_grad():
@@ -269,6 +287,12 @@ def _ppo_update(
             totals["value_loss"] += value_loss.item()
             totals["entropy"] += entropy.item()
             totals["approx_kl"] += approx_kl
+            if has_belief:
+                with torch.no_grad():
+                    top = belief_logits.float().topk(13, dim=-1).indices
+                    recall = opp_hand.gather(1, top).sum(-1) / opp_hand.sum(-1).clamp(min=1)
+                totals["belief_bce"] += belief_bce.item()
+                totals["belief_recall13"] += recall.mean().item()
             n_updates += 1
             epoch_kl += approx_kl
             epoch_count += 1
@@ -584,7 +608,8 @@ def train_ppo(cfg: PPOConfig, resume_checkpoint: dict | None = None) -> dict[str
                         f"wr={train_win_rate:.1%} w/l/d={wins}/{losses}/{draws} ep={n_episodes} "
                         f"pl={metrics['policy_loss']:+.5f} vl={metrics['value_loss']:.5f} "
                         f"ent={metrics['entropy']:.3f} kl={metrics['approx_kl']:.5f} "
-                        f"lr={lr:.2e} sps={sps:.0f} [{time.time()-t_start:.0f}s]"
+                        + (f"bel_r13={metrics['belief_recall13']:.1%} " if "belief_recall13" in metrics else "")
+                        + f"lr={lr:.2e} sps={sps:.0f} [{time.time()-t_start:.0f}s]"
                     )
 
                 if not cfg.no_curriculum:

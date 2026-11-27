@@ -8,7 +8,7 @@ from tqdm import tqdm
 
 from meldmaster.format import load_games
 from meldmaster.imitation import extract_bc_samples_many
-from meldmaster.rl.policy import RummyPolicy
+from meldmaster.rl.policy import build_policy
 
 
 def main():
@@ -20,6 +20,7 @@ def main():
     parser.add_argument("--batch", type=int, default=4096)
     parser.add_argument("--hidden", type=int, default=256)
     parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--policy-arch", default="conv", choices=["conv", "mlp", "oracle"])
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -40,22 +41,26 @@ def main():
     obs   = torch.from_numpy(samples["observations"])
     masks = torch.from_numpy(samples["action_masks"])
     acts  = torch.from_numpy(samples["actions"])
+    opp_hands = torch.from_numpy(samples["oracles"][:, :52])
 
-    loader = DataLoader(TensorDataset(obs, masks, acts),
+    loader = DataLoader(TensorDataset(obs, masks, acts, opp_hands),
                         batch_size=args.batch, shuffle=True, pin_memory=(device == "cuda"))
 
-    model = RummyPolicy(hidden_dim=args.hidden).to(device)
+    model = build_policy(args.policy_arch, hidden_dim=args.hidden).to(device)
+    has_belief = getattr(model, "has_belief", False)
     opt   = torch.optim.Adam(model.parameters(), lr=args.lr)
 
     acc = 0.0
     for epoch in tqdm(range(args.epochs), desc="Epochs"):
         total_loss = correct = n = 0
         model.train()
-        for o, m, a in tqdm(loader, desc=f"Epoch {epoch+1}", leave=False):
-            o, m, a = o.to(device), m.to(device), a.to(device)
+        for o, m, a, h in tqdm(loader, desc=f"Epoch {epoch+1}", leave=False):
+            o, m, a, h = o.to(device), m.to(device), a.to(device), h.to(device)
             logits = model.actor_forward(o)
             logits = model.masked_logits(logits, m)
             loss = F.cross_entropy(logits, a)
+            if has_belief:
+                loss = loss + 0.25 * F.binary_cross_entropy_with_logits(model.belief_forward(o), h)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
@@ -71,7 +76,7 @@ def main():
     args.out.parent.mkdir(parents=True, exist_ok=True)
     torch.save({
         "model_state": model.state_dict(),
-        "config": {"hidden_dim": args.hidden},
+        "config": {"hidden_dim": args.hidden, "policy_arch": args.policy_arch},
         "bc_accuracy": acc,
     }, args.out)
     print(f"Saved → {args.out}  (target acc: 65–75%)")

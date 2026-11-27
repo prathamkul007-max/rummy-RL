@@ -26,6 +26,8 @@ NUM_ACTIONS = 55
 NUM_CHANNELS = 10
 SCALAR_DIM = 7
 OBS_DIM = NUM_CHANNELS * NUM_CARDS + SCALAR_DIM
+# Privileged info for training only (oracle critic + belief targets): opponent hand, closed deck.
+ORACLE_DIM = 2 * NUM_CARDS
 
 _SHAPING_SCALE = 130.0
 
@@ -84,6 +86,8 @@ class RummyEnv(AECEnv):
                         low=0.0, high=1.0, shape=(OBS_DIM,), dtype=np.float32,
                     ),
                     "action_mask": spaces.MultiBinary(NUM_ACTIONS),
+                    # training-only privileged info; agents must not read it at play time
+                    "oracle": spaces.MultiBinary(ORACLE_DIM),
                 }
             )
             for agent in self.possible_agents
@@ -328,7 +332,17 @@ class RummyEnv(AECEnv):
         obs[s + 5] = n_live_outs / 20.0
         obs[s + 6] = ms["n_partial_melds"] / 20.0
 
-        return {"observation": obs, "action_mask": self._action_mask(agent)}
+        return {
+            "observation": obs,
+            "action_mask": self._action_mask(agent),
+            "oracle": self._oracle(agent),
+        }
+
+    def _oracle(self, agent: str) -> np.ndarray:
+        oracle = np.zeros(ORACLE_DIM, dtype=np.float32)
+        oracle[self._hands[self._opponent(agent)]] = 1.0
+        oracle[NUM_CARDS + np.asarray(self._deck._cards, dtype=np.int64)] = 1.0
+        return oracle
 
     def _action_mask(self, agent: str) -> np.ndarray:
         mask = np.zeros(NUM_ACTIONS, dtype=np.int8)

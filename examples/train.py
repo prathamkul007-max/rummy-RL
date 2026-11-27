@@ -24,8 +24,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--lr-end", type=float, default=3e-5)
     p.add_argument("--hidden-dim", type=int, default=256)
-    p.add_argument("--policy-arch", type=str, default="conv", choices=["conv", "mlp"],
-                   help="Policy architecture: conv (paper model) or mlp (vanilla baseline)")
+    p.add_argument("--policy-arch", type=str, default="conv", choices=["conv", "mlp", "oracle"],
+                   help="conv (paper model), mlp (vanilla baseline), or oracle "
+                        "(conv actor + belief head + privileged critic)")
+    p.add_argument("--belief-coef", type=float, default=0.25,
+                   help="Weight of the opponent-hand prediction loss (oracle arch only)")
     p.add_argument("--target-kl", type=float, default=0.015)
     p.add_argument("--selfplay-temp", type=float, default=0.5,
                    help="Temperature for self-play opponent sampling")
@@ -91,6 +94,7 @@ def main() -> None:
         lr_end=args.lr_end,
         hidden_dim=args.hidden_dim,
         policy_arch=args.policy_arch,
+        belief_coef=args.belief_coef,
         target_kl=args.target_kl if args.target_kl > 0 else None,
         selfplay_temperature=args.selfplay_temp,
         selfplay_sync_interval=args.selfplay_sync,

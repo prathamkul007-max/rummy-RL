@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from meldmaster.env import NUM_ACTIONS, OBS_DIM, RummyEnv
+from meldmaster.env import NUM_ACTIONS, OBS_DIM, ORACLE_DIM, RummyEnv
 
 _CMD_STEP = 0
 _CMD_CLOSE = 1
@@ -69,12 +69,13 @@ def _advance_all_to_learner(
     opponent,
     learner: str,
     opp_name: str,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     n = len(envs)
     rewards = np.zeros(n, dtype=np.float32)
     dones = np.zeros(n, dtype=bool)
     obs_arr = np.empty((n, OBS_DIM), dtype=np.float32)
     mask_arr = np.empty((n, NUM_ACTIONS), dtype=np.int8)
+    oracle_arr = np.empty((n, ORACLE_DIM), dtype=np.float32)
 
     use_batch = hasattr(opponent, "act_batch")
 
@@ -90,6 +91,7 @@ def _advance_all_to_learner(
                 obs_dict = envs[i].observe(learner)
                 obs_arr[i] = obs_dict["observation"].astype(np.float32)
                 mask_arr[i] = obs_dict["action_mask"].astype(np.int8)
+                oracle_arr[i] = obs_dict["oracle"]
                 dones[i] = True
             break
 
@@ -105,11 +107,13 @@ def _advance_all_to_learner(
                 obs_dict = env.observe(learner)
                 obs_arr[i] = obs_dict["observation"].astype(np.float32)
                 mask_arr[i] = obs_dict["action_mask"].astype(np.int8)
+                oracle_arr[i] = obs_dict["oracle"]
             elif env.agent_selection == learner:
                 rewards[i] = float(env.rewards.get(learner, 0.0))
                 obs_dict = env.observe(learner)
                 obs_arr[i] = obs_dict["observation"].astype(np.float32)
                 mask_arr[i] = obs_dict["action_mask"].astype(np.int8)
+                oracle_arr[i] = obs_dict["oracle"]
             else:
                 opp_obs_list.append(env.observe(opp_name))
                 opp_indices.append(i)
@@ -124,7 +128,7 @@ def _advance_all_to_learner(
 
         pending = opp_indices
 
-    return obs_arr, mask_arr, rewards, dones
+    return obs_arr, mask_arr, oracle_arr, rewards, dones
 
 
 def _load_weights_from_shm(shm_name: str, shm_size: int) -> dict:
@@ -193,8 +197,8 @@ def _batched_worker(
 
     for env in envs:
         env.reset()
-    obs_arr, mask_arr, _, _ = _advance_all_to_learner(envs, opponent, learner, opp_name)
-    pipe.send((obs_arr, mask_arr))
+    obs_arr, mask_arr, oracle_arr, _, _ = _advance_all_to_learner(envs, opponent, learner, opp_name)
+    pipe.send((obs_arr, mask_arr, oracle_arr))
 
     while True:
         try:
@@ -226,20 +230,20 @@ def _batched_worker(
             opponent = _make_opponent(new_name, new_kwargs)
             for env in envs:
                 env.reset()
-            obs_arr, mask_arr, _, _ = _advance_all_to_learner(
+            obs_arr, mask_arr, oracle_arr, _, _ = _advance_all_to_learner(
                 envs, opponent, learner, opp_name,
             )
-            pipe.send((obs_arr, mask_arr))
+            pipe.send((obs_arr, mask_arr, oracle_arr))
             continue
 
         actions = data
         for i in range(n_local):
             envs[i].step(int(actions[i]))
 
-        obs_arr, mask_arr, rewards, dones = _advance_all_to_learner(
+        obs_arr, mask_arr, oracle_arr, rewards, dones = _advance_all_to_learner(
             envs, opponent, learner, opp_name,
         )
-        pipe.send((obs_arr, mask_arr, rewards, dones))
+        pipe.send((obs_arr, mask_arr, oracle_arr, rewards, dones))
 
 
 def _distribute_envs(n_envs: int, n_workers: int) -> list[int]:
@@ -334,18 +338,19 @@ class VecRummyEnv:
             self._workers.append(p)
             offset += n_local
 
-        init_obs = []
-        init_masks = []
-        for pipe in self._parent_pipes:
-            obs, masks = pipe.recv()
-            init_obs.append(obs)
-            init_masks.append(masks)
+        self._recv_initial()
 
-        self._obs = np.concatenate(init_obs)
-        self._masks = np.concatenate(init_masks)
+    def _recv_initial(self) -> None:
+        msgs = [pipe.recv() for pipe in self._parent_pipes]
+        self._obs = np.concatenate([m[0] for m in msgs])
+        self._masks = np.concatenate([m[1] for m in msgs])
+        self._oracle = np.concatenate([m[2] for m in msgs])
 
     def get_obs(self) -> tuple[np.ndarray, np.ndarray]:
         return self._obs, self._masks
+
+    def get_oracle(self) -> np.ndarray:
+        return self._oracle
 
     def step(self, actions: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         offset = 0
@@ -358,9 +363,10 @@ class VecRummyEnv:
 
         offset = 0
         for pipe, n_local in zip(self._parent_pipes, self._envs_per_worker):
-            obs, masks, rew, d = pipe.recv()
+            obs, masks, oracle, rew, d = pipe.recv()
             self._obs[offset:offset + n_local] = obs
             self._masks[offset:offset + n_local] = masks
+            self._oracle[offset:offset + n_local] = oracle
             rewards[offset:offset + n_local] = rew
             dones[offset:offset + n_local] = d
             offset += n_local
@@ -371,14 +377,7 @@ class VecRummyEnv:
         self._opponent = opponent
         for pipe in self._parent_pipes:
             pipe.send((_CMD_SET_OPPONENT, (opponent, opponent_kwargs)))
-        init_obs = []
-        init_masks = []
-        for pipe in self._parent_pipes:
-            obs, masks = pipe.recv()
-            init_obs.append(obs)
-            init_masks.append(masks)
-        self._obs = np.concatenate(init_obs)
-        self._masks = np.concatenate(init_masks)
+        self._recv_initial()
 
     def set_selfplay(self, model, temperature: float = 0.5) -> None:
         nbytes = self._write_weights_to_shm(model)
@@ -391,14 +390,7 @@ class VecRummyEnv:
         }
         for pipe in self._parent_pipes:
             pipe.send((_CMD_SET_OPPONENT, ("_SelfPlay", kw)))
-        init_obs = []
-        init_masks = []
-        for pipe in self._parent_pipes:
-            obs, masks = pipe.recv()
-            init_obs.append(obs)
-            init_masks.append(masks)
-        self._obs = np.concatenate(init_obs)
-        self._masks = np.concatenate(init_masks)
+        self._recv_initial()
 
     def set_worker_opponents(
         self,
@@ -407,14 +399,7 @@ class VecRummyEnv:
         assert len(assignments) == self.n_workers
         for pipe, (name, kw) in zip(self._parent_pipes, assignments):
             pipe.send((_CMD_SET_OPPONENT, (name, kw)))
-        init_obs = []
-        init_masks = []
-        for pipe in self._parent_pipes:
-            obs, masks = pipe.recv()
-            init_obs.append(obs)
-            init_masks.append(masks)
-        self._obs = np.concatenate(init_obs)
-        self._masks = np.concatenate(init_masks)
+        self._recv_initial()
 
     def set_mixed_opponent(
         self,

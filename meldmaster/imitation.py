@@ -33,6 +33,7 @@ def extract_bc_samples(game: GameHistory) -> dict[str, np.ndarray]:
 
     observations: list[np.ndarray] = []
     action_masks: list[np.ndarray] = []
+    oracles: list[np.ndarray] = []
     actions: list[int] = []
     agent_ids: list[int] = []
 
@@ -50,6 +51,7 @@ def extract_bc_samples(game: GameHistory) -> dict[str, np.ndarray]:
 
         observations.append(obs["observation"].copy())
         action_masks.append(obs["action_mask"].copy())
+        oracles.append(obs["oracle"])
         actions.append(action_idx)
         agent_ids.append(agent_id)
 
@@ -66,6 +68,7 @@ def extract_bc_samples(game: GameHistory) -> dict[str, np.ndarray]:
         return {
             "observations": np.empty((0, 367), dtype=np.float32),
             "action_masks": np.empty((0, 55), dtype=np.int8),
+            "oracles": np.empty((0, 104), dtype=np.float32),
             "actions": np.empty((0,), dtype=np.int64),
             "agent_ids": np.empty((0,), dtype=np.int8),
             "outcomes": np.empty((0,), dtype=np.float32),
@@ -74,6 +77,7 @@ def extract_bc_samples(game: GameHistory) -> dict[str, np.ndarray]:
     return {
         "observations": np.stack(observations).astype(np.float32, copy=False),
         "action_masks": np.stack(action_masks).astype(np.int8, copy=False),
+        "oracles": np.stack(oracles),
         "actions": np.asarray(actions, dtype=np.int64),
         "agent_ids": np.asarray(agent_ids, dtype=np.int8),
         "outcomes": outcomes,
@@ -83,6 +87,7 @@ def extract_bc_samples(game: GameHistory) -> dict[str, np.ndarray]:
 def extract_bc_samples_many(games: Iterable[GameHistory]) -> dict[str, np.ndarray]:
     all_obs: list[np.ndarray] = []
     all_masks: list[np.ndarray] = []
+    all_oracles: list[np.ndarray] = []
     all_actions: list[np.ndarray] = []
     all_agent_ids: list[np.ndarray] = []
     all_outcomes: list[np.ndarray] = []
@@ -93,6 +98,7 @@ def extract_bc_samples_many(games: Iterable[GameHistory]) -> dict[str, np.ndarra
             continue
         all_obs.append(batch["observations"])
         all_masks.append(batch["action_masks"])
+        all_oracles.append(batch["oracles"])
         all_actions.append(batch["actions"])
         all_agent_ids.append(batch["agent_ids"])
         all_outcomes.append(batch["outcomes"])
@@ -101,6 +107,7 @@ def extract_bc_samples_many(games: Iterable[GameHistory]) -> dict[str, np.ndarra
         return {
             "observations": np.empty((0, 367), dtype=np.float32),
             "action_masks": np.empty((0, 55), dtype=np.int8),
+            "oracles": np.empty((0, 104), dtype=np.float32),
             "actions": np.empty((0,), dtype=np.int64),
             "agent_ids": np.empty((0,), dtype=np.int8),
             "outcomes": np.empty((0,), dtype=np.float32),
@@ -109,6 +116,7 @@ def extract_bc_samples_many(games: Iterable[GameHistory]) -> dict[str, np.ndarra
     return {
         "observations": np.concatenate(all_obs, axis=0),
         "action_masks": np.concatenate(all_masks, axis=0),
+        "oracles": np.concatenate(all_oracles, axis=0),
         "actions": np.concatenate(all_actions, axis=0),
         "agent_ids": np.concatenate(all_agent_ids, axis=0),
         "outcomes": np.concatenate(all_outcomes, axis=0),

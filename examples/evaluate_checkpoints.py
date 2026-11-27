@@ -20,10 +20,11 @@ from _evaluator import AGENT_MAP, STAT_CSV_FIELDS, _BaseEvaluator, aggregate
 CSV_FIELDS = ["checkpoint", "update", "opponent"] + STAT_CSV_FIELDS
 
 _worker_model = None
+_worker_search = None
 
 
-def _init_worker(ckpt_path: str) -> None:
-    global _worker_model
+def _init_worker(ckpt_path: str, search_cfg: dict | None = None) -> None:
+    global _worker_model, _worker_search
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
@@ -33,6 +34,15 @@ def _init_worker(ckpt_path: str) -> None:
     _worker_model = build_policy(policy_arch=policy_arch, hidden_dim=hidden_dim)
     _worker_model.load_state_dict(ckpt["model_state"])
     _worker_model.eval()
+    if search_cfg:
+        from meldmaster.search import BeliefSearchAgent
+        search_cfg = dict(search_cfg)
+        gan_path = search_cfg.pop("gan_path", None)
+        sampler = None
+        if gan_path:
+            from meldmaster.hand_gan import load_gan_sampler
+            sampler = load_gan_sampler(gan_path)
+        _worker_search = BeliefSearchAgent(_worker_model, seed=os.getpid(), hand_sampler=sampler, **search_cfg)
 
 
 def _play_one_game(args: tuple) -> dict:
@@ -58,10 +68,13 @@ def _play_one_game(args: tuple) -> dict:
             obs_t = torch.from_numpy(obs_dict["observation"].astype(np.float32)).unsqueeze(0)
             mask_t = torch.from_numpy(obs_dict["action_mask"].astype(np.int8)).unsqueeze(0)
             t0 = time.perf_counter_ns()
-            with torch.no_grad():
-                logits = model.actor_forward(obs_t)
-                logits = model.masked_logits(logits, mask_t)
-                action = int(logits.argmax(dim=-1).item())
+            if _worker_search is not None:
+                action = _worker_search.act(obs_dict)
+            else:
+                with torch.no_grad():
+                    logits = model.actor_forward(obs_t)
+                    logits = model.masked_logits(logits, mask_t)
+                    action = int(logits.argmax(dim=-1).item())
             t1 = time.perf_counter_ns()
         else:
             t0 = time.perf_counter_ns()
@@ -94,6 +107,10 @@ class EvalCheckpoints(_BaseEvaluator):
     def run(self) -> list[dict]:
         args = self.args
         alternate = not args.no_alternate
+        search_cfg = (
+            {"n_det": args.search_dets, "top_k": args.search_topk, "gan_path": args.gan}
+            if args.search else None
+        )
         checkpoints = _expand_checkpoint_args(args.checkpoints)
         rows: list[dict] = []
 
@@ -111,7 +128,7 @@ class EvalCheckpoints(_BaseEvaluator):
             with mp.Pool(
                 processes=args.workers,
                 initializer=_init_worker,
-                initargs=(str(ckpt_path),),
+                initargs=(str(ckpt_path), search_cfg),
             ) as pool:
                 for opp_idx, opp_name in enumerate(args.opponents):
                     tasks = [
@@ -197,6 +214,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--json", type=str, default="", help="Optional JSON output path")
     p.add_argument("--no-alternate", action="store_true", default=False,
                    help="Model always goes first")
+    p.add_argument("--search", action="store_true",
+                   help="Play with belief-sampled determinized search (oracle-arch checkpoints)")
+    p.add_argument("--search-dets", type=int, default=16, help="Sampled hidden states per decision")
+    p.add_argument("--search-topk", type=int, default=4, help="Candidate actions searched (by policy prior)")
+    p.add_argument("--gan", type=str, default="",
+                   help="With --search: sample opponent hands from this hand-GAN instead of the belief head")
     p.add_argument("--workers", type=int, default=min(32, max(1, os.cpu_count() or 1)),
                    help="Parallel worker processes")
     return p.parse_args()
